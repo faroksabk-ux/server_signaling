@@ -1,0 +1,13 @@
+{
+  "name": "pickup-dz-signaling",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Free room-code WebSocket signaling server for PICKUP DZ (no dependencies)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=16"
+  }
+}
