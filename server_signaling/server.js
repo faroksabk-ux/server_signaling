@@ -17,7 +17,8 @@
  *   {type:"join_room", code:"DZ-482"}           enter a room, get game server ip:port
  *   {type:"leave_room"}                         leave the current room
  *   {type:"room_list"}                          list open rooms
- *   {type:"register_server", port:7777}         Godot dedicated server signs in
+ *   {type:"register_server", port:7777,         Godot dedicated server signs in
+ *    host?:"public.host", public_port?:60533}   (public address = playit / port forward)
  *   {type:"signal", to:<id>, data:<any>}        relay a message to a room member
  *   {type:"ping"}
  *
@@ -46,6 +47,8 @@ const MAX_MEMBERS = 8;
 const MAX_FRAME = 64 * 1024;
 const DEFAULT_PORT = 8787;
 const DEFAULT_ENET_PORT = 7777;
+// Bump this when the protocol/behaviour changes. It is printed at startup and in /rooms.
+const SERVER_VERSION = "2-public-advertise";
 
 function argValue(name, fallback) {
   const args = process.argv.slice(2);
@@ -59,9 +62,14 @@ function argValue(name, fallback) {
 
 const PORT = parseInt(argValue("--port", process.env.PORT || String(DEFAULT_PORT)), 10) || DEFAULT_PORT;
 const HOST = argValue("--host", process.env.HOST || "0.0.0.0");
-// Public address of the machine that runs the Godot dedicated server (optional).
-// Set it when the signaling server is not on the same machine as the game server.
-const ADVERTISE = argValue("--advertise", process.env.ADVERTISE_HOST || "");
+// Public address of the Godot dedicated server (playit tunnel or port forward).
+// Format: host or host:port. Example: lotion-deli.tun.ply.gg:60533
+// Override: --advertise host:port | ADVERTISE_HOST=host:port (empty = LAN IP).
+const DEFAULT_ADVERTISE = "lotion-deli.tun.ply.gg:60533";
+const ADVERTISE_RAW = argValue("--advertise", process.env.ADVERTISE_HOST || DEFAULT_ADVERTISE);
+const _adv = parseHostPort(ADVERTISE_RAW);
+const ADVERTISE = _adv.host;
+const ADVERTISE_PORT = _adv.port;
 
 /** @type {Map<string, any>} code -> room */
 const rooms = new Map();
@@ -96,6 +104,28 @@ function lanIp() {
     }
   }
   return best;
+}
+
+// "host", "host:port", "[ipv6]:port" -> {host, port} (port 0 when absent).
+function parseHostPort(value) {
+  const v = String(value || "").trim();
+  if (!v) return { host: "", port: 0 };
+  let host = v;
+  let port = 0;
+  if (v.startsWith("[")) {
+    const end = v.indexOf("]");
+    if (end > 0) {
+      host = v.slice(0, end + 1);
+      const rest = v.slice(end + 1);
+      if (rest.startsWith(":")) port = clampPort(rest.slice(1));
+    }
+  } else if (v.split(":").length === 2) {
+    const parts = v.split(":");
+    host = parts[0];
+    port = clampPort(parts[1]);
+  }
+  if (!/^[A-Za-z0-9.\-:\[\]]+$/.test(host)) return { host: "", port: 0 };
+  return { host, port };
 }
 
 function cleanAddr(addr) {
@@ -200,20 +230,19 @@ function errorOut(conn, code, message) {
 function onCreateRoom(conn, msg) {
   if (conn.room) leaveRoom(conn, "left");
   const gs = latestGameServer();
-  // A registered Godot dedicated server owns the rooms: use its address and port.
-  let enetPort = gs && gs.port ? gs.port : clampPort(msg.port);
-  if (!enetPort) enetPort = DEFAULT_ENET_PORT;
-  let enetHost = String(msg.host || "").trim();
-  if (!enetHost) {
-    if (ADVERTISE) {
-      enetHost = ADVERTISE;
-    } else if (gs) {
-      // The dedicated Godot server is on the signaling machine: use that machine's LAN IP.
-      enetHost = lanIp() || gs.addr || "127.0.0.1";
-    } else {
-      enetHost = lanIp() || conn.localAddr || "127.0.0.1";
-    }
+  // A registered Godot dedicated server owns the rooms: use its public address.
+  // Order: public host the dedicated server registered > --advertise > LAN IP.
+  let enetHost = "";
+  let enetPort = 0;
+  if (gs) {
+    enetHost = gs.host || ADVERTISE || "";
+    enetPort = gs.publicPort || gs.port;
+  } else {
+    enetHost = ADVERTISE || String(msg.host || "").trim() || "";
+    enetPort = ADVERTISE_PORT || clampPort(msg.port);
   }
+  if (!enetHost) enetHost = lanIp() || (gs ? gs.addr : conn.localAddr) || "127.0.0.1";
+  if (!enetPort) enetPort = DEFAULT_ENET_PORT;
 
   const code = genCode();
   const room = {
@@ -335,15 +364,23 @@ function onSignal(conn, msg) {
 }
 
 function onRegisterServer(conn, msg) {
-  const port = clampPort(msg.port) || DEFAULT_ENET_PORT;
+  const localPort = clampPort(msg.port) || DEFAULT_ENET_PORT;
+  // Public address from the dedicated server (playit tunnel / port forward).
+  // Accepts host, host:port, public_port (or publicPort), or a "public" string.
+  let hostRaw = String(msg.host || msg.public || msg.advertise || "").trim();
+  let hp = parseHostPort(hostRaw);
+  const host = hp.host;
+  const publicPort = clampPort(msg.public_port || msg.publicPort) || hp.port || ADVERTISE_PORT || localPort;
   removeGameServer(conn);
   conn.isGameServer = true;
-  gameServers.push({ conn, port, addr: conn.localAddr });
-  console.log(`[GAME] Dedicated server #${conn.id} registered: ${conn.localAddr}:${port}`);
+  gameServers.push({ conn, port: localPort, host, publicPort, addr: conn.localAddr });
+  const shownHost = host || ADVERTISE || lanIp() || conn.localAddr || "127.0.0.1";
+  console.log(`[GAME] Dedicated server #${conn.id} registered: local UDP ${localPort}, public ${shownHost}:${publicPort}`);
   sendJson(conn, {
     type: "server_registered",
-    port,
-    host: ADVERTISE || lanIp() || conn.localAddr || "127.0.0.1",
+    port: publicPort,
+    host: shownHost,
+    local_port: localPort,
   });
 }
 
@@ -500,6 +537,8 @@ const server = http.createServer((req, res) => {
     const body = JSON.stringify({
       ok: true,
       service: "pickup-dz-signaling",
+      version: SERVER_VERSION,
+      advertise: ADVERTISE || "(lan)",
       rooms: listRooms(),
       game_servers: gameServers.filter((g) => g.conn && !g.conn.closed).length,
     });
@@ -567,6 +606,7 @@ server.on("error", (err) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`[SIGNALING] PICKUP DZ room server listening on ${HOST}:${PORT}`);
+  console.log(`[SIGNALING] Version ${SERVER_VERSION}, advertise ${ADVERTISE || "(lan)"}:${ADVERTISE_PORT || "-"}`);
   console.log(`[SIGNALING] WebSocket URL for the game: ws://<this-machine-ip>:${PORT}`);
   console.log(`[SIGNALING] Local check: http://127.0.0.1:${PORT}/rooms`);
 });
